@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # các biến được đọc bên trong chuỗi eval của check
 # Test add-agent.sh bang lenh gia (docker, ip, ss, ufw, iptables, systemctl, curl).
 set -u
 SCRIPT="$1"
