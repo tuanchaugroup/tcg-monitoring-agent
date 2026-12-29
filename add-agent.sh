@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Cài Node Exporter trên một máy Linux để Prometheus đọc CPU, RAM, đĩa và mạng.
-# Dùng: sudo bash add-agent.sh [--monitor IP] [--ip IP] [--name TEN] [--env MOI_TRUONG] [--site SITE]
+# Dùng: sudo bash add-agent.sh [--monitor IP] [--ip IP] [--name TEN] [--env MOI_TRUONG] [--site SITE] [--role VAI_TRO]
 set -euo pipefail
 
-IMAGE="quay.io/prometheus/node-exporter:v1.12.1"
+IMAGE="quay.io/prometheus/node-exporter:v1.13.1"
 CONTAINER="tcg-node-exporter"
 PORT=9100
 UNIT_NAME="tcg-node-exporter-firewall"
@@ -17,7 +17,7 @@ valid_ip() {
   for part in ${1//./ }; do ((10#$part <= 255)) || return 1; done
 }
 
-monitor="" ip="" name="$(hostname -s 2>/dev/null || hostname)" environment="dev" site="HO"
+monitor="" ip="" name="$(hostname -s 2>/dev/null || hostname)" environment="production" site="HO" role="application"
 while (($#)); do
   case "$1" in
     --monitor) monitor="${2:?}"; shift 2 ;;
@@ -25,13 +25,14 @@ while (($#)); do
     --name) name="${2:?}"; shift 2 ;;
     --env) environment="${2:?}"; shift 2 ;;
     --site) site="${2:?}"; shift 2 ;;
+    --role) role="${2:?}"; shift 2 ;;
     -h|--help) sed -n '2,3p' "$0"; exit 0 ;;
     *) die "Tùy chọn không hợp lệ: $1" ;;
   esac
 done
 
 [[ "$(id -u)" == 0 ]] || die "Cần chạy bằng sudo."
-for value in "$name" "$environment" "$site"; do
+for value in "$name" "$environment" "$site" "$role"; do
   [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]] || die "Tên không hợp lệ: $value"
 done
 
@@ -47,14 +48,24 @@ if [[ -z "$ip" ]]; then
   ip="$(sed -n 's/.* src \([0-9.]*\).*/\1/p' <<<"$route" | head -n1)"
 fi
 valid_ip "$ip" || die "IP của máy này không hợp lệ: '$ip'. Chỉ định bằng --ip."
+# 0.0.0.0 sẽ mở cổng trên mọi giao diện mà rule tường lửa không khớp gói nào.
+[[ "$ip" != 0.0.0.0 && "$ip" != 127.* ]] && ip -4 -o addr show | grep -F " inet $ip/" >/dev/null ||
+  die "IP của máy này phải là địa chỉ đang gán trên một giao diện mạng: $ip"
 
 if ! command -v docker >/dev/null 2>&1; then
   answer=""
-  [[ ! -t 0 ]] || read -rp "Máy chưa có Docker. Cài gói docker.io bằng apt? [y/N] " answer
+  [[ ! -t 0 ]] || read -rp "Máy chưa có Docker. Cài Docker làm đổi cấu hình mạng (chặn chuyển tiếp gói tin): không cài trên router hay máy chủ ảo hóa đang chạy. Cài docker.io bằng apt? [y/N] " answer
   [[ "$answer" == [yY] ]] || die "Cần Docker. Cài Docker rồi chạy lại."
   apt-get update
   apt-get install -y docker.io
 fi
+
+# Kiểm tra đủ điều kiện và tải image trước, để lỗi ở đây không làm mất exporter đang chạy.
+for tool in curl ss iptables; do
+  command -v "$tool" >/dev/null 2>&1 || die "Thiếu lệnh $tool."
+done
+docker info >/dev/null 2>&1 || die "Không truy cập được Docker daemon."
+docker pull "$IMAGE" >/dev/null || die "Không tải được image $IMAGE."
 
 # Chạy lại được: bỏ container do script này tạo trước khi kiểm tra cổng.
 docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
@@ -63,21 +74,16 @@ if ss -Hltn | awk '{print $4}' | grep -xE "(${ip//./\\.}|0\.0\.0\.0|\*|\[::\]):$
 fi
 
 # Chặn cổng trước khi chạy exporter: số liệu không có xác thực.
-if command -v ufw >/dev/null 2>&1 && ufw status | grep "Status: active" >/dev/null; then
-  # UFW đã bật sau lần cài trước: gỡ rule iptables riêng để khỏi chặn lẫn nhau.
-  if [[ -f "$UNIT_DIR/$UNIT_NAME.service" ]]; then
-    systemctl disable --now "$UNIT_NAME" >/dev/null 2>&1 || true
-    rm -f "$UNIT_DIR/$UNIT_NAME.service"
-  fi
-  ufw allow from "$monitor" to "$ip" port "$PORT" proto tcp
-else
-  rule="INPUT -p tcp -d $ip --dport $PORT ! -i lo ! -s $monitor -j DROP"
-  if command -v systemctl >/dev/null 2>&1; then
-    # Dừng unit cũ để gỡ rule của lần chạy trước (ví dụ khi đổi IP máy giám sát).
-    systemctl stop "$UNIT_NAME" >/dev/null 2>&1 || true
-    cat >"$UNIT_DIR/$UNIT_NAME.service" <<UNIT
+# Rule DROP riêng cần cả khi UFW bật: UFW có thể mặc định cho vào, hoặc đã có rule rộng hơn.
+rule="INPUT -p tcp -d $ip --dport $PORT ! -i lo ! -s $monitor -j DROP"
+if command -v systemctl >/dev/null 2>&1; then
+  # Dừng unit cũ để gỡ rule của lần chạy trước (ví dụ khi đổi IP máy giám sát).
+  systemctl stop "$UNIT_NAME" >/dev/null 2>&1 || true
+  cat >"$UNIT_DIR/$UNIT_NAME.service" <<UNIT
 [Unit]
 Description=Chi may giam sat duoc doc cong $PORT
+After=ufw.service
+Before=docker.service
 
 [Service]
 Type=oneshot
@@ -88,19 +94,30 @@ ExecStop=/bin/sh -c 'iptables -D $rule 2>/dev/null || true'
 [Install]
 WantedBy=multi-user.target
 UNIT
-    systemctl daemon-reload
-    systemctl enable "$UNIT_NAME" >/dev/null
-    systemctl restart "$UNIT_NAME"
-  else
-    # shellcheck disable=SC2086
-    iptables -C $rule 2>/dev/null || iptables -I $rule
-    echo "CẢNH BÁO: không có systemd, rule tường lửa sẽ mất sau khi khởi động lại." >&2
-  fi
+  systemctl daemon-reload
+  systemctl enable "$UNIT_NAME" >/dev/null
+  systemctl restart "$UNIT_NAME"
+else
+  # shellcheck disable=SC2086
+  iptables -C $rule 2>/dev/null || iptables -I $rule
+  echo "CẢNH BÁO: không có systemd, rule tường lửa sẽ mất sau khi khởi động lại." >&2
+fi
+
+# UFW đang bật thì mặc định chặn, nên phải cho máy giám sát đi qua.
+if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status | grep "Status: active" >/dev/null; then
+  # Gỡ rule do lần chạy trước thêm, để IP máy giám sát cũ không còn được phép.
+  LC_ALL=C ufw show added |
+    sed -n "s/^ufw allow from \([0-9.]*\) to \([0-9.]*\) port $PORT proto tcp comment '$CONTAINER'\$/\1 \2/p" |
+    while read -r old_monitor old_ip; do
+      [[ "$old_monitor $old_ip" == "$monitor $ip" ]] ||
+        ufw delete allow from "$old_monitor" to "$old_ip" port "$PORT" proto tcp </dev/null
+    done
+  ufw allow from "$monitor" to "$ip" port "$PORT" proto tcp comment "$CONTAINER"
 fi
 
 docker run -d --name "$CONTAINER" --restart unless-stopped \
   --network host --pid host --security-opt no-new-privileges:true \
-  --log-opt max-size=5m --log-opt max-file=2 \
+  --init --pids-limit 128 --log-opt max-size=5m --log-opt max-file=2 \
   -v /:/host:ro,rslave \
   "$IMAGE" \
   "--web.listen-address=$ip:$PORT" \
@@ -110,7 +127,7 @@ docker run -d --name "$CONTAINER" --restart unless-stopped \
 
 ready=false
 for _ in $(seq 30); do
-  if curl -fsS --max-time 2 "http://$ip:$PORT/metrics" 2>/dev/null | grep '^node_' >/dev/null; then
+  if curl -fsS --noproxy '*' --max-time 2 "http://$ip:$PORT/metrics" 2>/dev/null | grep '^node_' >/dev/null; then
     ready=true
     break
   fi
@@ -119,9 +136,12 @@ done
 [[ "$ready" == true ]] || die "Node Exporter chưa trả số liệu. Xem: docker logs $CONTAINER"
 
 cat <<MSG
-XONG: $name ($ip) đã sẵn sàng, chỉ $monitor đọc được cổng $PORT.
+XONG phần cài trên $name ($ip): Node Exporter đang trả số liệu tại chỗ.
+Chưa kiểm tra được từ máy giám sát. Trên máy giám sát ($monitor), chạy:
 
-Còn một bước trên máy giám sát, trong thư mục cài Central:
+  curl -s --max-time 5 http://$ip:$PORT/metrics | head -3
 
-  python3 scripts/add-target.py --kind linux --target $ip:$PORT --label environment=$environment --label site=$site --label hostname=$name
+Ra số liệu thì đăng ký, trong thư mục cài Central:
+
+  python3 scripts/add-target.py --kind linux --target $ip:$PORT --label environment=$environment --label site=$site --label host=$name --label hostname=$name --label role=$role
 MSG
