@@ -112,6 +112,12 @@ else
 fi
 # shellcheck disable=SC2086
 iptables -D $guard
+# Gỡ cả rule tạm sót lại từ lần chạy lỗi trước, nếu không nó chặn máy giám sát mới.
+iptables -S INPUT | grep -- "--comment $CONTAINER-tmp " | sed 's/^-A /-D /' |
+  while read -r stale; do
+    # shellcheck disable=SC2086
+    iptables $stale
+  done || true
 
 # UFW đang bật thì mặc định chặn, nên phải cho máy giám sát đi qua.
 if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status | grep "Status: active" >/dev/null; then
