@@ -49,7 +49,7 @@ if [[ -z "$ip" ]]; then
 fi
 valid_ip "$ip" || die "IP của máy này không hợp lệ: '$ip'. Chỉ định bằng --ip."
 # 0.0.0.0 sẽ mở cổng trên mọi giao diện mà rule tường lửa không khớp gói nào.
-[[ "$ip" != 0.0.0.0 && "$ip" != 127.* ]] && ip -4 -o addr show | grep -F " inet $ip/" >/dev/null ||
+[[ "$ip" != 0.0.0.0 && "$ip" != 127.* ]] && ip -4 -o addr show | grep -E " inet ${ip//./\\.}(/| peer )" >/dev/null ||
   die "IP của máy này phải là địa chỉ đang gán trên một giao diện mạng: $ip"
 
 if ! command -v docker >/dev/null 2>&1; then
@@ -60,22 +60,30 @@ if ! command -v docker >/dev/null 2>&1; then
   apt-get install -y docker.io
 fi
 
-# Kiểm tra đủ điều kiện và tải image trước, để lỗi ở đây không làm mất exporter đang chạy.
+# Mọi bước kiểm tra, tải image và đặt tường lửa làm trước khi thay container,
+# để lỗi giữa chừng không làm mất exporter đang chạy.
 for tool in curl ss iptables; do
   command -v "$tool" >/dev/null 2>&1 || die "Thiếu lệnh $tool."
 done
 docker info >/dev/null 2>&1 || die "Không truy cập được Docker daemon."
-docker pull "$IMAGE" >/dev/null || die "Không tải được image $IMAGE."
+docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE" >/dev/null ||
+  die "Không tải được image $IMAGE."
 
-# Chạy lại được: bỏ container do script này tạo trước khi kiểm tra cổng.
-docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-if ss -Hltn | awk '{print $4}' | grep -xE "(${ip//./\\.}|0\.0\.0\.0|\*|\[::\]):$PORT" >/dev/null; then
-  die "Cổng $PORT tại $ip đang bị chiếm. Xem bằng: ss -ltnp | grep $PORT"
+# Chạy lại với cùng địa chỉ thì cổng đang do chính exporter này giữ, không tính là bị chiếm.
+current="$(docker inspect --format '{{.State.Running}} {{join .Config.Cmd " "}}' "$CONTAINER" 2>/dev/null || true)"
+if [[ "$current " != "true "*"--web.listen-address=$ip:$PORT "* ]]; then
+  if ss -Hltn | awk '{print $4}' | grep -xE "(${ip//./\\.}|0\.0\.0\.0|\*|\[::\]):$PORT" >/dev/null; then
+    die "Cổng $PORT tại $ip đang bị chiếm. Xem bằng: ss -ltnp | grep $PORT"
+  fi
 fi
 
 # Chặn cổng trước khi chạy exporter: số liệu không có xác thực.
 # Rule DROP riêng cần cả khi UFW bật: UFW có thể mặc định cho vào, hoặc đã có rule rộng hơn.
 rule="INPUT -p tcp -d $ip --dport $PORT ! -i lo ! -s $monitor -j DROP"
+# Rule tạm giữ cổng đóng trong lúc thay rule cũ (exporter cũ có thể đang chạy).
+guard="INPUT -p tcp -d $ip --dport $PORT ! -i lo ! -s $monitor -m comment --comment $CONTAINER-tmp -j DROP"
+# shellcheck disable=SC2086
+iptables -I $guard
 if command -v systemctl >/dev/null 2>&1; then
   # Dừng unit cũ để gỡ rule của lần chạy trước (ví dụ khi đổi IP máy giám sát).
   systemctl stop "$UNIT_NAME" >/dev/null 2>&1 || true
@@ -102,6 +110,8 @@ else
   iptables -C $rule 2>/dev/null || iptables -I $rule
   echo "CẢNH BÁO: không có systemd, rule tường lửa sẽ mất sau khi khởi động lại." >&2
 fi
+# shellcheck disable=SC2086
+iptables -D $guard
 
 # UFW đang bật thì mặc định chặn, nên phải cho máy giám sát đi qua.
 if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status | grep "Status: active" >/dev/null; then
@@ -115,6 +125,7 @@ if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status | grep "Status: active"
   ufw allow from "$monitor" to "$ip" port "$PORT" proto tcp comment "$CONTAINER"
 fi
 
+docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 docker run -d --name "$CONTAINER" --restart unless-stopped \
   --network host --pid host --security-opt no-new-privileges:true \
   --init --pids-limit 128 --log-opt max-size=5m --log-opt max-file=2 \

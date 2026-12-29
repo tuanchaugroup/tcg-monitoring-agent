@@ -34,6 +34,7 @@ Chỉ có số liệu hệ điều hành. Script không thu log, số liệu con
 - Script luôn thêm rule `iptables` chặn mọi nguồn khác, giữ qua khởi động lại bằng unit `tcg-node-exporter-firewall`.
 - UFW đang bật: thêm cả rule `ufw allow` cho máy giám sát. Script không bật hay tắt UFW.
 - Bật UFW sau khi cài: chạy lại script để thêm rule `ufw allow`.
+- UFW đã có rule `deny` cho cổng 9100 đứng trước thì máy giám sát vẫn bị chặn: xóa rule đó.
 - Tường lửa khác (firewalld, chính sách `INPUT DROP` tự viết) phải tự mở cho máy giám sát.
 - Script không dùng cho chính máy giám sát.
 

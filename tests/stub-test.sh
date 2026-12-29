@@ -10,12 +10,17 @@ mkdir -p "$BIN"
 
 stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$BIN/$1"; chmod +x "$BIN/$1"; }
 stub id 'echo "${FAKE_UID:-0}"'
-stub docker 'echo "docker $*" >>"$LOG"; [[ "$1" != pull || -z "${FAKE_PULL_FAIL:-}" ]]'
-stub ip 'if [[ " $* " == *" addr "* ]]; then echo "2: eth0    inet 192.0.2.20/24 brd 192.0.2.255 scope global eth0"; else echo "${FAKE_ROUTE:-192.0.2.10 dev eth0 src 192.0.2.20 uid 0}"; fi'
+stub docker 'echo "docker $*" >>"$LOG"
+case "$1" in
+  pull) [[ -z "${FAKE_PULL_FAIL:-}" ]] ;;
+  image) [[ -n "${FAKE_IMAGE:-}" ]] ;;
+  inspect) [[ -n "${FAKE_CONTAINER:-}" ]] && echo "$FAKE_CONTAINER" ;;
+esac'
+stub ip 'if [[ " $* " == *" addr "* ]]; then echo "${FAKE_ADDR:-2: eth0    inet 192.0.2.20/24 brd 192.0.2.255 scope global eth0}"; else echo "${FAKE_ROUTE:-192.0.2.10 dev eth0 src 192.0.2.20 uid 0}"; fi'
 stub ss 'printf "%b" "${FAKE_SS:-}"'
 stub ufw 'if [[ "$1" == status ]]; then echo "Status: ${FAKE_UFW:-inactive}"; elif [[ "$1 $2" == "show added" ]]; then printf "%b" "${FAKE_UFW_ADDED:-}"; else echo "ufw $*" >>"$LOG"; fi'
 stub iptables 'echo "iptables $*" >>"$LOG"; [[ "$1" != -C ]]'
-stub systemctl 'echo "systemctl $*" >>"$LOG"'
+stub systemctl 'echo "systemctl $*" >>"$LOG"; [[ "$1" != restart || -z "${FAKE_SYSTEMCTL_FAIL:-}" ]]'
 stub curl 'echo "node_uname_info 1"'
 stub sleep ':'
 
@@ -79,6 +84,25 @@ check "khong go rule cua nguoi khac" '[[ $(grep -c "^ufw delete" "$WORK/log") -e
 
 ENVS=(FAKE_PULL_FAIL=1); run --monitor 192.0.2.10
 check "tai image loi thi giu exporter dang chay" '[[ $RC -ne 0 ]] && ! started && ! grep -q "^docker rm" "$WORK/log"'
+
+ENVS=("FAKE_ADDR=5: ppp0    inet 192.0.2.20 peer 192.0.2.1/32 scope global ppp0"); run --monitor 192.0.2.10
+check "chap nhan dia chi point-to-point (peer)" '[[ $RC -eq 0 ]] && started'
+
+ENVS=(FAKE_IMAGE=1 FAKE_PULL_FAIL=1); run --monitor 192.0.2.10
+check "image co san thi khong can tai lai" '[[ $RC -eq 0 ]] && started && ! grep -q "^docker pull" "$WORK/log"'
+
+own="true --web.listen-address=192.0.2.20:9100 --path.rootfs=/host"
+ENVS=("FAKE_CONTAINER=$own" "FAKE_SS=LISTEN 0 4096 192.0.2.20:9100 0.0.0.0:*\n"); run --monitor 192.0.2.10
+check "chay lai: cong do chinh exporter giu" '[[ $RC -eq 0 ]] && started'
+
+ENVS=("FAKE_CONTAINER=true --web.listen-address=192.0.2.21:9100" "FAKE_SS=LISTEN 0 4096 0.0.0.0:9100 0.0.0.0:*\n"); run --monitor 192.0.2.10
+check "exporter cu o dia chi khac, cong moi bi chiem: khong doi gi" '[[ $RC -ne 0 && "$OUT" == *"đang bị chiếm"* ]] && ! started && ! grep -qE "^(docker rm|iptables -I|ufw)" "$WORK/log"'
+
+ENVS=(FAKE_SYSTEMCTL_FAIL=1); run --monitor 192.0.2.10
+check "tuong lua loi thi giu exporter dang chay" '[[ $RC -ne 0 ]] && ! started && ! grep -q "^docker rm" "$WORK/log"'
+
+ENVS=(FAKE_UFW=inactive); run --monitor 192.0.2.10
+check "khong ho cong trong luc thay rule" '[[ $RC -eq 0 ]] && [[ $(grep -n "^iptables -I .*tcg-node-exporter-tmp" "$WORK/log" | head -1 | cut -d: -f1) -lt $(grep -n "^systemctl stop" "$WORK/log" | cut -d: -f1) ]] && [[ $(grep -n "^iptables -D .*tcg-node-exporter-tmp" "$WORK/log" | cut -d: -f1) -gt $(grep -n "^systemctl restart" "$WORK/log" | cut -d: -f1) ]]'
 
 echo "so test loi: $fails"
 [[ $fails -eq 0 ]]

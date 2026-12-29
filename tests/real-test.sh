@@ -16,6 +16,7 @@ refute() { local d="$1"; shift; if "$@"; then fail "$d"; else pass "$d"; fi; }
 reach() { ip netns exec "$1" curl -s --noproxy '*' --max-time 4 "http://$HOST:9100/metrics" 2>/dev/null | grep '^node_' >/dev/null; }
 rules() { iptables -S INPUT | grep -c -- '--dport 9100' || true; }
 containers() { docker ps -aq --filter name=tcg-node-exporter | wc -l; }
+quiet() { "$@" >/dev/null; }
 ufw_tagged() { ufw show added | grep "comment 'tcg-node-exporter'" || true; }
 install() {
   OUT="$(bash "$ROOT/add-agent.sh" "$@" 2>&1 </dev/null)"
@@ -27,10 +28,9 @@ only() { # chỉ máy $1 đọc được, máy $2 bị chặn
   expect "$3: máy giám sát đọc được" reach "$1"
   refute "$3: máy khác bị chặn" reach "$2"
 }
+# Chạy đúng khối lệnh gỡ trong README, để README sai thì test trượt.
 uninstall() {
-  docker rm -f tcg-node-exporter >/dev/null 2>&1
-  systemctl disable --now "$UNIT" >/dev/null 2>&1
-  rm -f "/etc/systemd/system/$UNIT.service"
+  awk '/^## Gỡ/{s=1} s && /^```bash/{b=1; next} b && /^```/{exit} b' "$ROOT/README.md" | bash >/dev/null 2>&1
   systemctl daemon-reload
 }
 
@@ -56,6 +56,7 @@ only mon str "A"
 expect "in lệnh đăng ký đủ nhãn" grep -q -- "--target $HOST:9100 --label environment=production --label site=HO --label host=runner-1 --label hostname=runner-1 --label role=application" <<<"$OUT"
 expect "unit bật cùng máy" systemctl is-enabled --quiet "$UNIT"
 expect "unit đang chạy" systemctl is-active --quiet "$UNIT"
+expect "unit chạy trước Docker" grep -qw docker.service <<<"$(systemctl show -p Before --value "$UNIT")"
 expect "unit hợp lệ" systemd-analyze verify "/etc/systemd/system/$UNIT.service"
 metrics="$(curl -s --noproxy '*' --max-time 5 "http://$HOST:9100/metrics")"
 for m in 'node_cpu_seconds_total' 'node_memory_MemAvailable_bytes' 'node_filesystem_avail_bytes{.*mountpoint="/"' 'node_network_receive_bytes_total{device="br-t"'; do
@@ -96,6 +97,9 @@ echo "== F. UFW mặc định cho vào, và có rule rộng cho cổng 9100"
 ufw default allow incoming >/dev/null
 ufw allow 9100/tcp >/dev/null
 only mon str "F"
+systemctl stop "$UNIT"
+expect "F đối chứng: bỏ rule DROP thì máy khác đọc được" reach str
+systemctl start "$UNIT"
 ufw delete allow 9100/tcp >/dev/null
 
 echo "== G. tắt UFW"
@@ -108,6 +112,7 @@ for _ in $(seq 30); do reach mon && break; sleep 1; done
 only mon str "H sau khi Docker khởi động lại"
 systemctl stop "$UNIT"
 expect "dừng unit thì gỡ rule" test "$(rules)" = 0
+expect "đối chứng: không có rule thì máy lạ đọc được" reach str
 systemctl start "$UNIT"
 expect "chạy unit thì có lại 1 rule" test "$(rules)" = 1
 only mon str "H sau khi chạy lại unit"
@@ -115,7 +120,8 @@ only mon str "H sau khi chạy lại unit"
 echo "== I. --ip không hợp lệ không thay đổi gì"
 before="$(iptables -S INPUT)"
 for bad in 0.0.0.0 127.0.0.1 10.99.0.77; do
-  refute "--ip $bad bị từ chối" install --monitor "$MON" --ip "$bad" >/dev/null
+  refute "--ip $bad bị từ chối" quiet install --monitor "$MON" --ip "$bad"
+  expect "--ip $bad: đúng lý do" grep -q "IP của máy này" <<<"$OUT"
 done
 expect "rule giữ nguyên" test "$(iptables -S INPUT)" = "$before"
 only mon str "I"
@@ -129,7 +135,8 @@ echo "== K. cổng đã có chương trình khác"
 python3 -m http.server 9100 --bind 0.0.0.0 >/dev/null 2>&1 &
 other=$!
 sleep 2
-refute "cổng bị chiếm mọi địa chỉ thì dừng" install --monitor "$MON" >/dev/null
+refute "cổng bị chiếm mọi địa chỉ thì dừng" quiet install --monitor "$MON"
+expect "đúng lý do: cổng bị chiếm" grep -q "đang bị chiếm" <<<"$OUT"
 expect "không thêm rule chặn lên chương trình khác" test "$(rules)" = 0
 kill "$other"
 wait "$other" 2>/dev/null
