@@ -69,6 +69,11 @@ expect "chạy lại xong" install --monitor "$MON"
 expect "đúng 1 rule iptables" test "$(rules)" = 1
 expect "đúng 1 container" test "$(containers)" = 1
 
+echo "== B2. rule tạm sót lại từ một lần chạy lỗi, với máy giám sát khác"
+iptables -I INPUT -p tcp -d "$HOST" --dport 9100 ! -i lo ! -s 10.99.0.50 -m comment --comment tcg-node-exporter-tmp -j DROP
+expect "chạy lại xong" install --monitor "$MON"
+only mon str "B2"
+expect "rule sót đã được gỡ" test "$(rules)" = 1
 echo "== C. đổi máy giám sát"
 expect "đổi IP xong" install --monitor "$STR"
 only str mon "C"
