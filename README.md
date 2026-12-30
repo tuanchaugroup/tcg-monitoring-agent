@@ -8,6 +8,7 @@ Bộ cài cho máy cần giám sát. Mỗi script làm một việc, chạy trê
 | `add-postgres.sh` | PostgreSQL cài trực tiếp trên máy |
 | `add-datastores.sh` | PostgreSQL, MariaDB/MySQL, Redis/Valkey, RabbitMQ chạy trong Docker |
 | `add-logs.sh` | Log hệ điều hành, PostgreSQL và container ([Grafana Alloy](https://github.com/grafana/alloy)) |
+| `add-cleanup.sh` | Không thu gì: cài lịch dọn đĩa hằng tuần |
 
 ## Cần có
 
@@ -106,6 +107,39 @@ Trước khi cài nên biết:
 - Khi máy có Docker, user `alloy` được thêm vào nhóm `docker`, tương đương quyền root.
 - Muốn một container không gửi log: gắn label Docker `tcg.monitoring.logs=off`.
 - Máy giám sát phải mở cổng 3100 cho IP của máy này.
+
+## Dọn đĩa hằng tuần
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tuanchaugroup/tcg-monitoring-agent/MA_COMMIT/add-cleanup.sh -o add-cleanup.sh
+less add-cleanup.sh
+sudo bash add-cleanup.sh --image-prefix ghcr.io/TO_CHUC/
+sudo tcg-cleanup --dry-run
+```
+
+`--dry-run` chỉ in ra, không xoá. Volume và image chưa đủ 6 ngày sẽ chưa hiện trong danh sách.
+
+Script cài `/usr/local/sbin/tcg-cleanup`, một timer dọn chạy 02:00 Chủ nhật (đổi bằng `--schedule`) và một timer chạy hằng giờ chỉ để ghi sổ xem volume, image nào đang không ai dùng. Mỗi lần dọn:
+
+| Xoá gì | Điều kiện |
+|---|---|
+| Cache build | không dùng trong 7 ngày |
+| Volume không tên | không container nào gắn, ở mọi lần kiểm tra trong 6 ngày |
+| Image không còn tên | không container nào dùng, ở mọi lần kiểm tra trong 6 ngày |
+| Image thuộc `--image-prefix` | như trên |
+| Thư mục tạm của job và cache npm của GitHub runner | mỗi lần dọn |
+| Log hệ thống của ClickHouse (`--clickhouse TEN_CONTAINER`) | mỗi lần dọn |
+| Cache `apt` | mỗi lần dọn |
+
+Trước khi cài nên biết:
+
+- Xoá rồi không lấy lại được. Volume không tên của một database đã gỡ container quá 6 ngày cũng bị xoá. Database cần giữ phải dùng volume có tên, script không đụng tới.
+- Kiểm tra mỗi giờ một lần, nên container chỉ sống vài phút giữa hai lần kiểm tra không được tính là đã dùng.
+- Chỉ khai `--image-prefix` cho image kéo lại được từ registry.
+- Runner đang build thì script chờ tối đa 2 giờ, quá thì bỏ qua phần dọn của build. Trước mỗi lần xoá đều kiểm tra lại.
+- Không đụng tới volume có tên, image còn tên hoặc ghim digest nằm ngoài tiền tố đã khai, và thư mục mã nguồn của runner.
+
+Xem lần chạy gần nhất: `sudo journalctl -u tcg-cleanup -n 50`. Gỡ: `sudo bash add-cleanup.sh --remove`.
 
 ## Lưu ý
 

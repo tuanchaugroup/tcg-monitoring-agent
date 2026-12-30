@@ -11,15 +11,18 @@ jobs:
         with:
           persist-credentials: false
       - name: shellcheck
-        run: shellcheck -S warning -x add-agent.sh add-postgres.sh add-logs.sh add-datastores.sh tests/*.sh
+        run: shellcheck -S warning -x add-agent.sh add-postgres.sh add-logs.sh add-datastores.sh add-cleanup.sh tests/*.sh
       - name: Test với lệnh giả
         run: |
           bash tests/stub-test.sh ./add-agent.sh
           bash tests/stub-postgres-test.sh ./add-postgres.sh
           bash tests/stub-logs-test.sh ./add-logs.sh
           bash tests/stub-datastores-test.sh ./add-datastores.sh
+          bash tests/stub-cleanup-test.sh ./add-cleanup.sh
       - name: Test thật (Docker, iptables, ufw, systemd)
         run: sudo CI=true bash tests/real-test.sh
+      - name: Test thật lịch dọn đĩa (Docker, systemd)
+        run: sudo CI=true bash tests/real-cleanup-test.sh
   postgres:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
