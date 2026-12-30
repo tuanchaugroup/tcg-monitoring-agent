@@ -229,8 +229,9 @@ save_firewall() { # các cổng đang dùng
   local unit="$UNIT_DIR/$FW_UNIT.service" old="" port rule
   [[ ! -f "$unit" ]] || old="$(sed -n "s/^ExecStart=.*|| iptables -I \(.*\)'\$/\1/p" "$unit")"
   {
+    # StartLimitIntervalSec=0: unit được khởi động lại sau mỗi database, mặc định systemd chặn từ lần thứ 6 trong 10 giây.
     # Chạy trước Docker để không có khoảng hở lúc khởi động: tự tạo chuỗi, Docker giữ nguyên rule trong đó.
-    printf '[Unit]\nDescription=Chi may giam sat duoc doc exporter cua database\nBefore=docker.service\n\n'
+    printf '[Unit]\nDescription=Chi may giam sat duoc doc exporter cua database\nBefore=docker.service\nStartLimitIntervalSec=0\n\n'
     printf '[Service]\nType=oneshot\nRemainAfterExit=yes\n'
     printf "ExecStart=/bin/sh -c 'iptables -N DOCKER-USER 2>/dev/null || true'\n"
     for port in "$@"; do

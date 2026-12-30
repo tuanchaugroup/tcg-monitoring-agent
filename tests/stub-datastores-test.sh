@@ -72,6 +72,7 @@ check "exporter vao cung mang voi database" 'created tcg-exp-app-pg | grep -q --
 check "chi may giam sat doc duoc cong" 'grep -qF -- "--ctorigdstport 9121 ! -s 192.0.2.10 -j DROP" "$unit" && grep -q "^iptables -I DOCKER-USER .*--ctorigdstport 9187 " "$WORK/log"'
 check "rule chi chan chieu di, khong chan goi tra loi" 'grep -q "^iptables -I DOCKER-USER .*--ctdir ORIGINAL .*--ctorigdstport 9187 " "$WORK/log" && ! grep "ctorigdstport" "$unit" | grep -qv -- "--ctdir ORIGINAL"'
 check "rule co truoc khi Docker chay sau khi khoi dong lai" 'grep -q "^Before=docker.service" "$unit" && grep -q "iptables -N DOCKER-USER" "$unit"'
+check "khoi dong lai nhieu lan lien tiep khong bi systemd chan" 'grep -q "^StartLimitIntervalSec=0" "$unit"'
 check "luu rule truoc khi exporter chay" '(( $(grep -n "^systemctl restart tcg-datastores-firewall" "$WORK/log" | head -n1 | cut -d: -f1) < $(grep -n "^docker start tcg-exp-app-pg" "$WORK/log" | cut -d: -f1) ))'
 check "kiem tra ca cong da mo tren IP cua may" 'grep -q "^curl .*http://192.0.2.20:9187/metrics" "$WORK/log"'
 check "redis exporter khong cho goi /scrape toi dia chi khac" 'grep -q "^REDIS_EXPORTER_DISABLE_SCRAPE_ENDPOINT=true" "$WORK/state/tcg-exp-jms-redis.env"'
