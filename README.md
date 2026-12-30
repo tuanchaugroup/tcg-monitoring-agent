@@ -124,7 +124,7 @@ Script cài `/usr/local/sbin/tcg-cleanup`, một timer dọn chạy 02:00 Chủ 
 | Xoá gì | Điều kiện |
 |---|---|
 | Cache build | không dùng trong 7 ngày |
-| Volume không tên | không container nào gắn, ở mọi lần kiểm tra trong 6 ngày |
+| Volume không tên | không container nào gắn, ở mọi lần kiểm tra trong 6 ngày; sao lưu trước khi xoá |
 | Image không còn tên | không container nào dùng, ở mọi lần kiểm tra trong 6 ngày |
 | Image thuộc `--image-prefix` | như trên |
 | Thư mục tạm của job và cache npm của GitHub runner | mỗi lần dọn |
@@ -133,13 +133,25 @@ Script cài `/usr/local/sbin/tcg-cleanup`, một timer dọn chạy 02:00 Chủ 
 
 Trước khi cài nên biết:
 
-- Xoá rồi không lấy lại được. Volume không tên của một database đã gỡ container quá 6 ngày cũng bị xoá. Database cần giữ phải dùng volume có tên, script không đụng tới.
+- Volume không tên của một database đã gỡ container quá 6 ngày cũng bị xoá, chỉ còn bản sao trong 30 ngày. Database cần giữ phải dùng volume có tên, script không đụng tới.
+- Image, cache build, thư mục tạm và log đã xoá thì không có bản sao.
 - Kiểm tra mỗi giờ một lần, nên container chỉ sống vài phút giữa hai lần kiểm tra không được tính là đã dùng.
 - Chỉ khai `--image-prefix` cho image kéo lại được từ registry.
 - Runner đang build thì script chờ tối đa 2 giờ, quá thì bỏ qua phần dọn của build. Trước mỗi lần xoá đều kiểm tra lại.
 - Không đụng tới volume có tên, image còn tên hoặc ghim digest nằm ngoài tiền tố đã khai, và thư mục mã nguồn của runner.
 
-Xem lần chạy gần nhất: `sudo journalctl -u tcg-cleanup -n 50`. Gỡ: `sudo bash add-cleanup.sh --remove`.
+### Sao lưu và khôi phục volume
+
+Trước khi xoá, mỗi volume được nén vào `/var/backups/tcg-cleanup` (chỉ root đọc được) và giữ ít nhất 30 ngày. Nén không xong, hoặc ổ trống không đủ chứa dữ liệu (tính chưa nén) cộng thêm 2 GiB, thì volume được giữ nguyên.
+
+```bash
+sudo ls -lh /var/backups/tcg-cleanup
+sudo tcg-cleanup --restore MA_VOLUME
+```
+
+`MA_VOLUME` là ít nhất 12 ký tự đầu của tên tệp. Dữ liệu được khôi phục vào volume mới `tcg-restore-<12 ký tự>`; volume có tên nên lịch dọn không đụng tới. Ghi nhớ: bản sao nằm cùng ổ đĩa, chỉ để lấy lại khi xoá nhầm, không thay cho sao lưu database.
+
+Xem lần chạy gần nhất: `sudo journalctl -u tcg-cleanup -n 50`. Gỡ: `sudo bash add-cleanup.sh --remove` (bản sao volume được giữ lại, khi đó không còn tự xoá).
 
 ## Lưu ý
 

@@ -24,6 +24,12 @@ docker pull -q hello-world:latest >/dev/null || exit 1
 pinned="$(docker image inspect -f '{{index .RepoDigests 0}}' hello-world:latest)"
 docker rmi hello-world:latest >/dev/null && docker pull -q "$pinned" >/dev/null || exit 1
 anonymous="$(docker volume create)"
+# Dữ liệu có chủ sở hữu và quyền riêng, như thư mục dữ liệu database.
+data="$(docker volume inspect -f '{{.Mountpoint}}' "$anonymous")"
+echo hello >"$data/f" && chown 999:999 "$data" "$data/f" && chmod 700 "$data" || exit 1
+backups=/var/backups/tcg-cleanup
+backup="$backups/$anonymous.tar.gz"
+old_backup="$backups/$(printf 'c%.0s' {1..64}).tar.gz"
 docker volume create tcg-keep-data >/dev/null
 
 expect "cài được" bash "$ROOT/add-cleanup.sh" --image-prefix tcg-test.local/
@@ -44,8 +50,12 @@ expect "bỏ qua thì volume còn" volume "$anonymous"
 mkdir -p /etc/systemd/system/tcg-cleanup.service.d
 printf '[Service]\nEnvironment=TCG_RUNNER_PATTERN=%s\n' "$TCG_RUNNER_PATTERN" >/etc/systemd/system/tcg-cleanup.service.d/test.conf
 systemctl daemon-reload
+mkdir -p "$backups" && touch -d '31 days ago' "$old_backup"
 expect "service chạy thành công" systemctl start tcg-cleanup.service
 refute "volume không tên đã xoá" volume "$anonymous"
+expect "có bản sao của volume đã xoá" test -f "$backup"
+expect "chỉ root đọc được bản sao" test "$(stat -c %a "$backups") $(stat -c %a "$backup")" = "700 600"
+refute "bản sao quá hạn đã xoá" test -e "$old_backup"
 expect "volume có tên còn" volume tcg-keep-data
 refute "image không dùng đã xoá" image tcg-test.local/app:old
 expect "image đang dùng còn" image tcg-test.local/app:used
@@ -53,12 +63,20 @@ expect "image ngoài tiền tố còn" image alpine:3
 expect "image ghim digest ngoài tiền tố còn" image "$pinned"
 expect "volume gắn container đã dừng còn" volume "$attached"
 
+restored="tcg-restore-${anonymous:0:12}"
+expect "khôi phục được" /usr/local/sbin/tcg-cleanup --restore "${anonymous:0:12}"
+data="$(docker volume inspect -f '{{.Mountpoint}}' "$restored")"
+expect "dữ liệu khôi phục đúng" grep -qx hello "$data/f"
+expect "chủ sở hữu và quyền giữ nguyên" test "$(stat -c '%u:%g %a' "$data") $(stat -c '%u:%g' "$data/f")" = "999:999 700 999:999"
+
 expect "gỡ được" bash "$ROOT/add-cleanup.sh" --remove
+expect "gỡ thì bản sao còn" test -f "$backup"
 refute "timer đã tắt" test -e /etc/systemd/system/timers.target.wants/tcg-cleanup.timer
 refute "timer ghi sổ đã tắt" test -e /etc/systemd/system/timers.target.wants/tcg-cleanup-record.timer
 ((fails == 0)) || journalctl -u tcg-cleanup --no-pager | tail -40
 
 rm -rf /etc/systemd/system/tcg-cleanup.service.d
-docker rm tcg-keep tcg-keep-volume >/dev/null; docker volume rm tcg-keep-data "$attached" >/dev/null
+docker rm tcg-keep tcg-keep-volume >/dev/null; docker volume rm tcg-keep-data "$attached" "$restored" >/dev/null
+rm -rf "${backups:?}"
 echo "Số lỗi: $fails"
 exit "$((fails > 0))"
