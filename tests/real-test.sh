@@ -2,21 +2,14 @@
 # Chạy add-agent.sh thật (Docker, iptables, ufw, systemd) trên một máy Ubuntu dùng một lần.
 # Hai network namespace đóng vai máy giám sát và máy lạ. KHÔNG chạy trên máy đang dùng.
 set -uo pipefail
-[[ "${CI:-}" == true && "$(id -u)" == 0 ]] || { echo "Chỉ chạy bằng root trong CI."; exit 2; }
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HOST=10.99.0.1 MON=10.99.0.2 STR=10.99.0.3
+# shellcheck source=tests/netns.sh
+source "$ROOT/tests/netns.sh"
 UNIT=tcg-node-exporter-firewall
-fails=0
-
-pass() { echo "ok   $1"; }
-fail() { echo "FAIL $1"; fails=$((fails + 1)); }
-expect() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
-refute() { local d="$1"; shift; if "$@"; then fail "$d"; else pass "$d"; fi; }
-
 reach() { ip netns exec "$1" curl -s --noproxy '*' --max-time 4 "http://$HOST:9100/metrics" 2>/dev/null | grep '^node_' >/dev/null; }
+reach_c() { ip netns exec "$1" curl -s --noproxy '*' --max-time 10 "http://$HOST:9338/metrics" 2>/dev/null | grep '^container_' >/dev/null; }
 rules() { iptables -S INPUT | grep -c -- '--dport 9100' || true; }
 containers() { docker ps -aq --filter name=tcg-node-exporter | wc -l; }
-quiet() { "$@" >/dev/null; }
 ufw_tagged() { ufw show added | grep "comment 'tcg-node-exporter'" || true; }
 install() {
   OUT="$(bash "$ROOT/add-agent.sh" "$@" 2>&1 </dev/null)"
@@ -36,19 +29,7 @@ uninstall() {
 
 command -v ufw >/dev/null || apt-get install -y ufw >/dev/null
 ufw --force disable >/dev/null
-ip link add br-t type bridge
-ip addr add "$HOST/24" dev br-t
-ip link set br-t up
-for pair in "mon $MON" "str $STR"; do
-  read -r ns addr <<<"$pair"
-  ip netns add "$ns"
-  ip link add "v-$ns" type veth peer name "e-$ns"
-  ip link set "e-$ns" netns "$ns"
-  ip link set "v-$ns" master br-t up
-  ip netns exec "$ns" ip addr add "$addr/24" dev "e-$ns"
-  ip netns exec "$ns" ip link set "e-$ns" up
-  ip netns exec "$ns" ip link set lo up
-done
+setup_netns
 
 echo "== A. cài mới, UFW tắt"
 expect "script chạy xong" install --monitor "$MON" --name runner-1
@@ -153,6 +134,28 @@ only mon str "K"
 expect "chương trình ở 127.0.0.1 vẫn chạy" curl -s --noproxy '*' --max-time 4 -o /dev/null http://127.0.0.1:9100/
 kill "$other"
 uninstall
+
+echo "== L. --docker: số liệu từng container"
+expect "cài kèm cAdvisor" install --monitor "$MON" --docker --name runner-1
+expect "máy giám sát đọc được cAdvisor" reach_c mon
+refute "máy khác bị chặn ở cổng cAdvisor" reach_c str
+only mon str "L node exporter"
+cm="$(ip netns exec mon curl -s --noproxy '*' --max-time 20 "http://$HOST:9338/metrics")"
+for m in container_cpu_usage_seconds_total container_memory_working_set_bytes container_network_receive_bytes_total \
+         container_network_transmit_bytes_total container_start_time_seconds container_spec_memory_limit_bytes \
+         container_last_seen container_oom_events_total; do
+  expect "cAdvisor có $m theo tên container" grep -Eq "^$m\{.*name=\"tcg-node-exporter\"|^$m\{.*name=\"tcg-cadvisor\"" <<<"$cm"
+done
+expect "số liệu có nhãn image (cảnh báo container dựa vào nhãn này)" grep -Eq '^container_memory_working_set_bytes\{.*image="quay.io/prometheus/node-exporter' <<<"$cm"
+expect "đúng 1 container cAdvisor" test "$(docker ps -q --filter name=tcg-cadvisor | wc -l)" = 1
+echo "-- tên số liệu cAdvisor"; metric_names <<<"$cm"
+echo "-- mẫu nhãn"; grep -E '^container_(memory_working_set_bytes|network_receive_bytes_total|cpu_usage_seconds_total|fs_reads_bytes_total|fs_writes_bytes_total)\{' <<<"$cm" | head -12
+expect "chạy lại --docker không lỗi" install --monitor "$MON" --docker
+expect "vẫn đúng 1 rule cổng 9338" test "$(iptables -S INPUT | grep -c -- '--dport 9338')" = 1
+docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' tcg-cadvisor
+uninstall
+expect "gỡ hết cAdvisor" test "$(docker ps -aq --filter name=tcg-cadvisor | wc -l)" = 0
+expect "gỡ hết rule cổng 9338" test "$(iptables -S INPUT | grep -c -- '--dport 9338')" = 0
 
 echo "số test lỗi: $fails"
 ((fails == 0))

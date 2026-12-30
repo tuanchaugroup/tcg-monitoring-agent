@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Cài Node Exporter trên một máy Linux để Prometheus đọc CPU, RAM, đĩa và mạng.
-# Dùng: sudo bash add-agent.sh [--monitor IP] [--ip IP] [--name TEN] [--env MOI_TRUONG] [--site SITE] [--role VAI_TRO]
+# Cài Node Exporter trên một máy Linux để Prometheus đọc CPU, RAM, đĩa và mạng; thêm --docker để đọc từng container.
+# Dùng: sudo bash add-agent.sh [--monitor IP] [--docker] [--ip IP] [--name TEN] [--env MOI_TRUONG] [--site SITE] [--role VAI_TRO]
 set -euo pipefail
 
 IMAGE="quay.io/prometheus/node-exporter:v1.13.1"
 CONTAINER="tcg-node-exporter"
 PORT=9100
-UNIT_NAME="tcg-node-exporter-firewall"
+CADVISOR_IMAGE="ghcr.io/google/cadvisor:v0.62.0"
+CADVISOR_CONTAINER="tcg-cadvisor"
+CADVISOR_PORT=9338
 UNIT_DIR="${TCG_UNIT_DIR:-/etc/systemd/system}"
 
 die() { echo "LỖI: $*" >&2; exit 1; }
@@ -17,10 +19,11 @@ valid_ip() {
   for part in ${1//./ }; do ((10#$part <= 255)) || return 1; done
 }
 
-monitor="" ip="" name="$(hostname -s 2>/dev/null || hostname)" environment="production" site="HO" role="application"
+monitor="" ip="" name="$(hostname -s 2>/dev/null || hostname)" environment="production" site="HO" role="application" with_docker=false
 while (($#)); do
   case "$1" in
     --monitor) monitor="${2:?}"; shift 2 ;;
+    --docker) with_docker=true; shift ;;
     --ip) ip="${2:?}"; shift 2 ;;
     --name) name="${2:?}"; shift 2 ;;
     --env) environment="${2:?}"; shift 2 ;;
@@ -32,6 +35,8 @@ while (($#)); do
 done
 
 [[ "$(id -u)" == 0 ]] || die "Cần chạy bằng sudo."
+# Đã cài cAdvisor thì lần chạy sau cũng cập nhật nó, nếu không cổng 9338 giữ rule của máy giám sát cũ.
+[[ ! -e "$UNIT_DIR/$CADVISOR_CONTAINER-firewall.service" ]] || with_docker=true
 for value in "$name" "$environment" "$site" "$role"; do
   [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]] || die "Tên không hợp lệ: $value"
 done
@@ -66,30 +71,37 @@ for tool in curl ss iptables; do
   command -v "$tool" >/dev/null 2>&1 || die "Thiếu lệnh $tool."
 done
 docker info >/dev/null 2>&1 || die "Không truy cập được Docker daemon."
-docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE" >/dev/null ||
-  die "Không tải được image $IMAGE."
+
+pull_image() {
+  docker image inspect "$1" >/dev/null 2>&1 || docker pull "$1" >/dev/null || die "Không tải được image $1."
+}
 
 # Chạy lại với cùng địa chỉ thì cổng đang do chính exporter này giữ, không tính là bị chiếm.
-current="$(docker inspect --format '{{.State.Running}} {{join .Config.Cmd " "}}' "$CONTAINER" 2>/dev/null || true)"
-if [[ "$current " != "true "*"--web.listen-address=$ip:$PORT "* ]]; then
-  if ss -Hltn | awk '{print $4}' | grep -xE "(${ip//./\\.}|0\.0\.0\.0|\*|\[::\]):$PORT" >/dev/null; then
-    die "Cổng $PORT tại $ip đang bị chiếm. Xem bằng: ss -ltnp | grep $PORT"
+check_port() { # cổng, tên container, tham số địa chỉ của container đó
+  local current
+  current="$(docker inspect --format '{{.State.Running}} {{join .Config.Cmd " "}}' "$2" 2>/dev/null || true)"
+  [[ "$current " != "true "*"$3 "* ]] || return 0
+  if ss -Hltn | awk '{print $4}' | grep -xE "(${ip//./\\.}|0\.0\.0\.0|\*|\[::\]):$1" >/dev/null; then
+    die "Cổng $1 tại $ip đang bị chiếm. Xem bằng: ss -ltnp | grep $1"
   fi
-fi
+}
 
 # Chặn cổng trước khi chạy exporter: số liệu không có xác thực.
 # Rule DROP riêng cần cả khi UFW bật: UFW có thể mặc định cho vào, hoặc đã có rule rộng hơn.
-rule="INPUT -p tcp -d $ip --dport $PORT ! -i lo ! -s $monitor -j DROP"
-# Rule tạm giữ cổng đóng trong lúc thay rule cũ (exporter cũ có thể đang chạy).
-guard="INPUT -p tcp -d $ip --dport $PORT ! -i lo ! -s $monitor -m comment --comment $CONTAINER-tmp -j DROP"
-# shellcheck disable=SC2086
-iptables -I $guard
-if command -v systemctl >/dev/null 2>&1; then
-  # Dừng unit cũ để gỡ rule của lần chạy trước (ví dụ khi đổi IP máy giám sát).
-  systemctl stop "$UNIT_NAME" >/dev/null 2>&1 || true
-  cat >"$UNIT_DIR/$UNIT_NAME.service" <<UNIT
+protect_port() { # cổng, tên dùng cho unit và nhãn rule
+  local port="$1" name_tag="$2" rule guard unit
+  unit="$2-firewall"
+  rule="INPUT -p tcp -d $ip --dport $port ! -i lo ! -s $monitor -j DROP"
+  # Rule tạm giữ cổng đóng trong lúc thay rule cũ (exporter cũ có thể đang chạy).
+  guard="INPUT -p tcp -d $ip --dport $port ! -i lo ! -s $monitor -m comment --comment $name_tag-tmp -j DROP"
+  # shellcheck disable=SC2086
+  iptables -I $guard
+  if command -v systemctl >/dev/null 2>&1; then
+    # Dừng unit cũ để gỡ rule của lần chạy trước (ví dụ khi đổi IP máy giám sát).
+    systemctl stop "$unit" >/dev/null 2>&1 || true
+    cat >"$UNIT_DIR/$unit.service" <<UNIT
 [Unit]
-Description=Chi may giam sat duoc doc cong $PORT
+Description=Chi may giam sat duoc doc cong $port
 After=ufw.service
 Before=docker.service
 
@@ -102,35 +114,52 @@ ExecStop=/bin/sh -c 'iptables -D $rule 2>/dev/null || true'
 [Install]
 WantedBy=multi-user.target
 UNIT
-  systemctl daemon-reload
-  systemctl enable "$UNIT_NAME" >/dev/null
-  systemctl restart "$UNIT_NAME"
-else
-  # shellcheck disable=SC2086
-  iptables -C $rule 2>/dev/null || iptables -I $rule
-  echo "CẢNH BÁO: không có systemd, rule tường lửa sẽ mất sau khi khởi động lại." >&2
-fi
-# shellcheck disable=SC2086
-iptables -D $guard
-# Gỡ cả rule tạm sót lại từ lần chạy lỗi trước, nếu không nó chặn máy giám sát mới.
-iptables -S INPUT | grep -- "--comment $CONTAINER-tmp " | sed 's/^-A /-D /' |
-  while read -r stale; do
+    systemctl daemon-reload
+    systemctl enable "$unit" >/dev/null
+    systemctl restart "$unit"
+  else
     # shellcheck disable=SC2086
-    iptables $stale
-  done || true
+    iptables -C $rule 2>/dev/null || iptables -I $rule
+    echo "CẢNH BÁO: không có systemd, rule tường lửa sẽ mất sau khi khởi động lại." >&2
+  fi
+  # shellcheck disable=SC2086
+  iptables -D $guard
+  # Gỡ cả rule tạm sót lại từ lần chạy lỗi trước, nếu không nó chặn máy giám sát mới.
+  iptables -S INPUT | grep -- "--comment $name_tag-tmp " | sed 's/^-A /-D /' |
+    while read -r stale; do
+      # shellcheck disable=SC2086
+      iptables $stale
+    done || true
 
-# UFW đang bật thì mặc định chặn, nên phải cho máy giám sát đi qua.
-if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status | grep "Status: active" >/dev/null; then
-  # Gỡ rule do lần chạy trước thêm, để IP máy giám sát cũ không còn được phép.
-  LC_ALL=C ufw show added |
-    sed -n "s/^ufw allow from \([0-9.]*\) to \([0-9.]*\) port $PORT proto tcp comment '$CONTAINER'\$/\1 \2/p" |
-    while read -r old_monitor old_ip; do
-      [[ "$old_monitor $old_ip" == "$monitor $ip" ]] ||
-        ufw delete allow from "$old_monitor" to "$old_ip" port "$PORT" proto tcp </dev/null
-    done
-  ufw allow from "$monitor" to "$ip" port "$PORT" proto tcp comment "$CONTAINER"
-fi
+  # UFW đang bật thì mặc định chặn, nên phải cho máy giám sát đi qua.
+  if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status | grep "Status: active" >/dev/null; then
+    # Gỡ rule do lần chạy trước thêm, để IP máy giám sát cũ không còn được phép.
+    LC_ALL=C ufw show added |
+      sed -n "s/^ufw allow from \([0-9.]*\) to \([0-9.]*\) port $port proto tcp comment '$name_tag'\$/\1 \2/p" |
+      while read -r old_monitor old_ip; do
+        [[ "$old_monitor $old_ip" == "$monitor $ip" ]] ||
+          ufw delete allow from "$old_monitor" to "$old_ip" port "$port" proto tcp </dev/null
+      done
+    ufw allow from "$monitor" to "$ip" port "$port" proto tcp comment "$name_tag"
+  fi
+}
 
+wait_metric() { # cổng, mẫu dòng số liệu
+  for _ in $(seq "$3"); do
+    if curl -fsS --noproxy '*' --max-time 10 "http://$ip:$1/metrics" 2>/dev/null | grep -E "$2" >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+pull_image "$IMAGE"
+[[ "$with_docker" == false ]] || pull_image "$CADVISOR_IMAGE"
+check_port "$PORT" "$CONTAINER" "--web.listen-address=$ip:$PORT"
+[[ "$with_docker" == false ]] || check_port "$CADVISOR_PORT" "$CADVISOR_CONTAINER" "--listen_ip=$ip --port=$CADVISOR_PORT"
+
+protect_port "$PORT" "$CONTAINER"
 docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 docker run -d --name "$CONTAINER" --restart unless-stopped \
   --network host --pid host --security-opt no-new-privileges:true \
@@ -141,16 +170,26 @@ docker run -d --name "$CONTAINER" --restart unless-stopped \
   "--path.rootfs=/host" \
   '--collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run/credentials/.+|var/lib/docker/.+|var/lib/containers/.+)($|/)' \
   >/dev/null
+wait_metric "$PORT" '^node_' 30 || die "Node Exporter chưa trả số liệu. Xem: docker logs $CONTAINER"
 
-ready=false
-for _ in $(seq 30); do
-  if curl -fsS --noproxy '*' --max-time 2 "http://$ip:$PORT/metrics" 2>/dev/null | grep '^node_' >/dev/null; then
-    ready=true
-    break
-  fi
-  sleep 1
-done
-[[ "$ready" == true ]] || die "Node Exporter chưa trả số liệu. Xem: docker logs $CONTAINER"
+if [[ "$with_docker" == true ]]; then
+  protect_port "$CADVISOR_PORT" "$CADVISOR_CONTAINER"
+  docker rm -f "$CADVISOR_CONTAINER" >/dev/null 2>&1 || true
+  # cAdvisor cần --privileged để đọc cgroup và sự kiện hết bộ nhớ của mọi container.
+  docker run -d --name "$CADVISOR_CONTAINER" --restart unless-stopped \
+    --network host --privileged --device /dev/kmsg --no-healthcheck \
+    --memory 384m --pids-limit 256 --log-opt max-size=5m --log-opt max-file=2 \
+    -v /:/rootfs:ro -v /var/run:/var/run:ro -v /sys:/sys:ro \
+    -v /var/lib/docker:/var/lib/docker:ro -v /dev/disk:/dev/disk:ro \
+    "$CADVISOR_IMAGE" \
+    "--listen_ip=$ip" "--port=$CADVISOR_PORT" \
+    --docker_only=true --store_container_labels=false --housekeeping_interval=30s \
+    --enable_metrics=cpu,memory,network,diskIO,oom_event \
+    >/dev/null
+  # Có số liệu kèm tên container mới là đọc được Docker; chỉ mở được cổng thì chưa đủ.
+  wait_metric "$CADVISOR_PORT" '^container_memory_working_set_bytes\{.*name="[^"]+"' 90 ||
+    die "cAdvisor không đọc được container nào. Xem: docker logs $CADVISOR_CONTAINER"
+fi
 
 cat <<MSG
 XONG phần cài trên $name ($ip): Node Exporter đang trả số liệu tại chỗ.
@@ -162,3 +201,11 @@ Ra số liệu thì đăng ký, trong thư mục cài Central:
 
   python3 scripts/add-target.py --kind linux --target $ip:$PORT --label environment=$environment --label site=$site --label host=$name --label hostname=$name --label role=$role
 MSG
+if [[ "$with_docker" == true ]]; then
+  cat <<MSG
+
+cAdvisor đang trả số liệu từng container. Đăng ký thêm:
+
+  python3 scripts/add-target.py --kind docker --target $ip:$CADVISOR_PORT --label environment=$environment --label site=$site --label host=$name --label hostname=$name --label role=$role
+MSG
+fi

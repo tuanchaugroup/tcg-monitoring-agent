@@ -26,7 +26,7 @@ stub sleep ':'
 
 fails=0
 run() {
-  LOG="$WORK/log"; : >"$LOG"; rm -rf "$WORK/units"; mkdir -p "$WORK/units"
+  LOG="$WORK/log"; : >"$LOG"; [[ -n "${KEEP_UNITS:-}" ]] || rm -rf "$WORK/units"; mkdir -p "$WORK/units"
   OUT="$(env LOG="$LOG" TCG_UNIT_DIR="$WORK/units" PATH="$BIN:/usr/bin" "${ENVS[@]}" bash "$SCRIPT" "$@" 2>&1 </dev/null)"
   RC=$?
 }
@@ -103,6 +103,35 @@ check "tuong lua loi thi giu exporter dang chay" '[[ $RC -ne 0 ]] && ! started &
 
 ENVS=(FAKE_UFW=inactive); run --monitor 192.0.2.10
 check "khong ho cong trong luc thay rule" '[[ $RC -eq 0 ]] && [[ $(grep -n "^iptables -I .*tcg-node-exporter-tmp" "$WORK/log" | head -1 | cut -d: -f1) -lt $(grep -n "^systemctl stop" "$WORK/log" | cut -d: -f1) ]] && [[ $(grep -n "^iptables -D .*tcg-node-exporter-tmp" "$WORK/log" | cut -d: -f1) -gt $(grep -n "^systemctl restart" "$WORK/log" | cut -d: -f1) ]]'
+
+# --docker: cAdvisor
+stub curl 'echo "node_uname_info 1"; echo "container_memory_working_set_bytes{id=\"/docker/a\",name=\"web\"} 1"'
+
+ENVS=(FAKE_UFW=inactive); run --monitor 192.0.2.10
+check "khong co --docker thi khong cai cadvisor" '[[ $RC -eq 0 ]] && ! grep -q cadvisor "$WORK/log" && [[ ! -e "$WORK/units/tcg-cadvisor-firewall.service" ]]'
+
+ENVS=(FAKE_UFW=active); run --monitor 192.0.2.10 --name app-01 --docker
+cunit="$WORK/units/tcg-cadvisor-firewall.service"
+check "--docker: chay cadvisor chi nghe IP cua may" '[[ $RC -eq 0 ]] && grep -q "^docker run .*--name tcg-cadvisor .*--network host .*ghcr.io/google/cadvisor:v0.62.0 --listen_ip=192.0.2.20 --port=9338" "$WORK/log"'
+check "--docker: tat healthcheck cua image vi no hoi cong 8080" 'grep -q "^docker run .*--name tcg-cadvisor .*--no-healthcheck" "$WORK/log"'
+check "--docker: van cai node exporter" 'grep -q "^docker run .*--name tcg-node-exporter" "$WORK/log"'
+check "--docker: chan nguon khac o cong 9338" '[[ -f "$cunit" ]] && grep -qF -- "-d 192.0.2.20 --dport 9338 ! -i lo ! -s 192.0.2.10 -j DROP" "$cunit"'
+check "--docker: rule ufw cho cong 9338" 'grep -q "^ufw allow from 192.0.2.10 to 192.0.2.20 port 9338 proto tcp comment tcg-cadvisor" "$WORK/log"'
+check "--docker: chan cong truoc khi chay cadvisor" '[[ $(grep -n "^systemctl restart tcg-cadvisor" "$WORK/log" | cut -d: -f1) -lt $(grep -n "^docker run .*tcg-cadvisor" "$WORK/log" | cut -d: -f1) ]]'
+check "--docker: in lenh dang ky docker" '[[ "$OUT" == *"--kind docker --target 192.0.2.20:9338"* ]]'
+
+ENVS=("FAKE_SS=LISTEN 0 4096 0.0.0.0:9338 0.0.0.0:*\n"); run --monitor 192.0.2.10 --docker
+check "--docker: cong 9338 bi chiem thi khong doi gi" '[[ $RC -ne 0 && "$OUT" == *"9338"*"đang bị chiếm"* ]] && ! started && ! grep -qE "^(docker rm|iptables -I|ufw)" "$WORK/log"'
+
+KEEP_UNITS=1
+: >"$WORK/units/tcg-cadvisor-firewall.service"
+ENVS=(FAKE_UFW=inactive); run --monitor 192.0.2.11
+check "chay lai khong co --docker van cap nhat cadvisor da cai" '[[ $RC -eq 0 ]] && grep -q "^docker run .*--name tcg-cadvisor" "$WORK/log" && grep -qF -- "! -s 192.0.2.11 -j DROP" "$WORK/units/tcg-cadvisor-firewall.service"'
+KEEP_UNITS=""
+
+stub curl 'echo "node_uname_info 1"'
+ENVS=(FAKE_UFW=inactive); run --monitor 192.0.2.10 --docker
+check "--docker: cadvisor khong thay container thi bao loi" '[[ $RC -ne 0 && "$OUT" == *"không đọc được container"* ]]'
 
 echo "so test loi: $fails"
 [[ $fails -eq 0 ]]
